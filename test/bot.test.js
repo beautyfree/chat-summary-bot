@@ -1,0 +1,134 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {DatabaseSync} from 'node:sqlite';
+import fs from 'node:fs';
+import bot,{onUpdate,runJob,scheduled,splitText} from '../src/index.js';
+const now=()=>Math.floor(Date.now()/1000);
+const group='-9001', recipient='9002';
+const migration=fs.readFileSync(new URL('../migrations/0001_init.sql',import.meta.url),'utf8');
+function fixture(t){
+ const db=new DatabaseSync(':memory:');db.exec(migration);const queue=[],sent=[],ai=[];let member='member';let fail=false;
+ const env={GROUP_CHAT_ID:group,RECIPIENT_ID:recipient,BOT_USERNAME:'digest_test_bot',TELEGRAM_BOT_TOKEN:'test-token',OPENAI_API_KEY:'fake-key',WEBHOOK_SECRET:'fake-secret',DB:{prepare(sql){return {bind(...args){const stmt=db.prepare(sql);return {first:async()=>stmt.get(...args),all:async()=>({results:stmt.all(...args)}),run:async()=>({meta:{changes:Number(stmt.run(...args).changes)}})}}}},batch:async(list)=>Promise.all(list.map(s=>s.run()))},JOBS:{send:async(x)=>queue.push(x)}};
+ t.mock.method(globalThis,'fetch',async(url,req)=>{const p=JSON.parse(req.body);if(url.includes('openai.com')){ai.push(p);return fail?new Response('{}',{status:429}):Response.json({output:[{content:[{type:'output_text',text:p.text?.format?.name==='weekly_digest'?JSON.stringify({recap:'Обзор недели',predictions:['Шутка один','Шутка два']}):'Обсудили поездку.'}]}]});}if(url.endsWith('/getChatMember'))return Response.json({ok:true,result:{status:String(p.user_id)===recipient?member:'administrator'}});if(url.endsWith('/sendMessage')){sent.push(p);return Response.json({ok:true,result:{message_id:1}});}throw Error('Unexpected mocked call');});
+ const update=(text,opts={})=>({update_id:opts.id??1,[opts.edited?'edited_message':'message']:{message_id:opts.id??1,date:opts.date??now()-1,chat:{type:opts.private?'private':'supergroup',id:opts.chat??(opts.private?recipient:group)},from:{id:opts.user??(opts.private?recipient:123),first_name:'Тест',is_bot:opts.bot??false},text}});
+ return {db,env,queue,sent,ai,update,setMember:x=>member=x,setFail:x=>fail=x};
+}
+test('unauthenticated webhook rejected; other chat ignored',async t=>{const f=fixture(t);const r=await bot.fetch(new Request('https://example.invalid/telegram',{method:'POST',body:'{}'}),f.env);assert.equal(r.status,401);await onUpdate(f.env,f.update('not our chat',{chat:'-1008'}));assert.equal(f.db.prepare('select count(*) n from messages').get().n,0);});
+test('before group binding only /id responds; does not collect',async t=>{const f=fixture(t);f.env.GROUP_CHAT_ID='';await onUpdate(f.env,f.update('private chat content'));await onUpdate(f.env,f.update('/id'));assert.equal(f.sent.length,1);assert.match(f.sent[0].text,/-9001/);assert.equal(f.db.prepare('select count(*) n from messages').get().n,0);});
+test('authenticated webhook persists messages; edits and duplicate delivery are safe',async t=>{const f=fixture(t);const r=await bot.fetch(new Request('https://example.invalid/telegram',{method:'POST',headers:{'x-telegram-bot-api-secret-token':'fake-secret'},body:JSON.stringify(f.update('first'))}),f.env);assert.equal(r.status,200);await onUpdate(f.env,f.update('second',{edited:true}));await onUpdate(f.env,f.update('second',{edited:true}));assert.deepEqual(f.db.prepare('select body from messages').all().map(v=>v.body),['second']);});
+test('command and mention enqueue summary with 60-second throttling; ignores command for other bot',async t=>{const f=fixture(t);await onUpdate(f.env,f.update('/summary@other_bot'));assert.equal(f.queue.length,0);await onUpdate(f.env,f.update('@digest_test_bot',{id:2}));await onUpdate(f.env,f.update('/summary',{id:3}));assert.equal(f.queue.length,1);assert.equal(f.queue[0].target,group);});
+test('summary uses only recent allowed chat data; output sent only once, no model storage',async t=>{const f=fixture(t);await onUpdate(f.env,f.update('встречаемся завтра',{id:2}));await onUpdate(f.env,f.update('stale',{id:3,date:now()-90000}));await onUpdate(f.env,f.update('/summary',{id:4}));const job=f.queue[0];await runJob(f.env,job);await runJob(f.env,job);assert.equal(f.ai.length,1);assert.equal(f.ai[0].store,false);assert.match(f.ai[0].input,/встречаемся завтра/);assert.doesNotMatch(f.ai[0].input,/stale/);assert.match(f.sent.at(-1).text,/Обсудили поездку/);});
+test('private subscription restricted to recipient and membership, /stop cancels daily',async t=>{const f=fixture(t);await onUpdate(f.env,f.update('/start',{private:true,chat:'444',user:'444'}));assert.equal(f.sent.length,0);f.setMember('left');await onUpdate(f.env,f.update('/start',{private:true}));assert.equal(f.db.prepare('select count(*) n from settings').get().n,0);f.setMember('member');await onUpdate(f.env,f.update('/start',{private:true}));await scheduled(f.env,Date.now());assert.equal(f.queue.length,1);await onUpdate(f.env,f.update('/stop',{private:true}));await runJob(f.env,f.queue[0]);assert.equal(f.ai.length,0);});
+test('daily group and private destinations share one summary, cleanup old data',async t=>{const f=fixture(t);await onUpdate(f.env,f.update('новость',{id:10}));f.db.prepare('INSERT INTO messages VALUES(?,?,?,?,?,?)').run(group,99,now()-8*86400,'old','delete me',null);await onUpdate(f.env,f.update('/start',{private:true}));await onUpdate(f.env,f.update('/daily_on',{id:20}));await scheduled(f.env,Date.now());assert.equal(f.db.prepare('select count(*) n from messages').get().n,1);await runJob(f.env,f.queue[0]);assert.equal(f.ai.length,1);assert.deepEqual(f.sent.slice(-2).map(p=>p.chat_id),[recipient,group]);});
+test('retry on model failure; no duplicate summary',async t=>{const f=fixture(t);await onUpdate(f.env,f.update('hello',{id:11}));await onUpdate(f.env,f.update('/summary',{id:12}));f.setFail(true);await assert.rejects(runJob(f.env,f.queue[0]));f.setFail(false);await runJob(f.env,f.queue[0]);await runJob(f.env,f.queue[0]);assert.equal(f.ai.length,2);assert.equal(f.sent.filter(p=>p.text.includes('Обсудили')).length,1);});
+test('plain output splits below Telegram character limit',()=>{const parts=splitText('🙂'.repeat(5000));assert.ok(parts.length>1);assert.ok(parts.every(s=>s.length<=3800));});
+test('webhook /summary stays silent until the finished summary, in group and DM', async t => {
+  const f = fixture(t);
+  await onUpdate(f.env, f.update('Едем в субботу', {id: 20}));
+  for (const dm of [false, true]) {
+    const before = f.sent.length;
+    const r = await bot.fetch(new Request('https://example.invalid/telegram', {
+      method: 'POST', headers: {'x-telegram-bot-api-secret-token':'fake-secret'},
+      body: JSON.stringify(f.update('/summary', {id: dm ? 22 : 21, private: dm}))
+    }), f.env);
+    assert.equal(r.status, 200);
+    assert.equal(f.sent.length, before);
+    assert.equal(f.queue.length, 1);
+    await runJob(f.env, f.queue.shift());
+    assert.equal(f.sent.length, before + 1);
+    assert.match(f.sent.at(-1).text, /Обсудили поездку/);
+    assert.match(f.ai.at(-1).instructions, /свой друган.*Без эмодзи/);
+    assert.match(f.ai.at(-1).instructions, /сами ребята матерятся.*можешь материться.*обойдись без мата/);
+  }
+});
+
+const sunday=Date.parse('2026-12-27T09:00:00Z')/1000;
+const weeklyCron='0 9 * * SUN';
+async function trigger(f,end=sunday,cron=weeklyCron){
+  let task;
+  await bot.scheduled({scheduledTime:end*1000,cron},f.env,{waitUntil(p){task=p}});
+  await task;
+}
+function weekFixture(t){
+  t.mock.method(Date,'now',()=>sunday*1000+3000);
+  const f=fixture(t);
+  const insert=f.db.prepare('INSERT INTO messages VALUES(?,?,?,?,?,null)');
+  let id=0;
+  f.add=(time,text,chat=group)=>insert.run(chat,++id,time,'Автор',text);
+  return f;
+}
+test('Sunday noon MSK to noon MSK, group only, duplicate safe, forecast last',async t=>{
+  const f=weekFixture(t);
+  const start=sunday-7*86400;
+  f.add(start-1,'too-old');f.add(start,'first-in');f.add(sunday-1,'last-in');
+  f.add(sunday,'next-week');f.add(start+1,'foreign','-888');
+  await trigger(f,sunday-86400);await trigger(f,sunday-3600);
+  assert.equal(f.queue.length,0);
+  await trigger(f);await trigger(f);
+  const j=f.queue[0];
+  assert.deepEqual(j,{kind:'weekly',target:group,group,id:'weekly:'+sunday+':'+group,end:sunday});
+  await runJob(f.env,{...j,target:recipient});await runJob(f.env,{...j,id:'forged'});
+  assert.equal(f.ai.length,0);
+  for(const body of f.queue)await bot.queue({messages:[{body,ack(){},retry(){assert.fail()}}]},f.env);
+  assert.equal(f.ai.length,1);
+  assert.match(f.ai[0].input,/first-in.*last-in/s);
+  assert.doesNotMatch(f.ai[0].input,/too-old|next-week|foreign/);
+  assert.equal(f.ai[0].store,false);
+  assert.match(f.ai[0].instructions,/шуточных прогноза/);
+  assert.deepEqual(f.sent.map(p=>p.chat_id),[group]);
+  assert.match(f.sent[0].text,/Ранее в нашем сериале.*12-20 12:00.*12-27 12:00.*Прогноз на следующую неделю.*— Шутка один\n— Шутка два$/s);
+});
+test('weekly, private daily and manual requests stay separate',async t=>{
+  const f=weekFixture(t);
+  f.add(sunday-1,'recent');f.add(sunday-3*86400,'older');
+  await onUpdate(f.env,f.update('/start',{private:true}));
+  f.sent.length=0;
+  await trigger(f);await runJob(f.env,f.queue.shift());
+  await onUpdate(f.env,f.update('/summary',{id:42}));await runJob(f.env,f.queue.shift());
+  const evening=sunday+8*3600;
+  Date.now.mock.mockImplementation(()=>evening*1000);
+  await trigger(f,evening,'0 17 * * *');
+  assert.equal(f.queue[0].kind,'daily');
+  await runJob(f.env,f.queue.shift());
+  assert.deepEqual(f.sent.map(x=>x.chat_id),[group,group,recipient]);
+  for(const r of f.ai.slice(1)){
+    assert.equal(r.text,undefined);assert.doesNotMatch(r.instructions,/прогноза/);
+    assert.doesNotMatch(r.input,/older/);
+  }
+});
+test('high volume spans all seven days, bounded calls and silent sampling',async t=>{
+  const f=weekFixture(t);
+  for(let d=0;d<7;d++)for(let i=0;i<700;i++)f.add(sunday-(7-d)*86400+i,'day'+d+'-'+i+'x'.repeat(80));
+  await trigger(f);await runJob(f.env,f.queue[0]);
+  assert.ok(f.ai.length>1 && f.ai.length<=4);
+  const all=f.ai.map(x=>x.input).join(' ');
+  for(let d=0;d<7;d++)for(const i of [0,699])assert.ok(all.includes('day'+d+'-'+i+'x'));
+  assert.ok(f.ai.every(x=>x.input.length<=100000 && x.store===false));
+  assert.doesNotMatch(f.sent[0].text,/выборк|из 7 суток|неполная|записи начались/i);
+});
+test('no group disables weekly and empty week creates no invented forecast',async t=>{
+  const f=weekFixture(t);f.env.GROUP_CHAT_ID='';await trigger(f);assert.equal(f.queue.length,0);
+  f.env.GROUP_CHAT_ID=group;await trigger(f);await runJob(f.env,f.queue[0]);
+  assert.equal(f.ai.length,0);assert.equal(f.sent.length,0);
+});
+test('quiet periods get a short manual reply and no automatic posts',async t=>{
+  const f=weekFixture(t);
+  await onUpdate(f.env,f.update('/summary'));
+  await runJob(f.env,f.queue.shift());
+  assert.match(f.sent[0].text,/пересказывать нечего/);
+  await onUpdate(f.env,f.update('/start',{private:true}));
+  await onUpdate(f.env,f.update('/daily_on',{id:3}));
+  const count=f.sent.length;
+  await scheduled(f.env,Date.now());
+  await runJob(f.env,f.queue.shift());
+  assert.equal(f.sent.length,count);
+  assert.equal(f.ai.length,0);
+});
+test('busy day has bounded input and no coverage notices',async t=>{
+  const f=weekFixture(t);
+  for(let i=0;i<80;i++)f.add(sunday-100+i,'x'.repeat(3000));
+  await onUpdate(f.env,f.update('/summary',{id:90}));
+  await runJob(f.env,f.queue.shift());
+  assert.ok(f.ai[0].input.length<100100);
+  assert.equal(f.sent[0].text,'Саммари за 24 часа\n\nОбсудили поездку.');
+});

@@ -1,0 +1,42 @@
+{
+  "name": "__WORKER_NAME__",
+  "workers_dev": true,
+  "preview_urls": false,
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-24",
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "__D1_NAME__",
+      "database_id": "__D1_ID__"
+    }
+  ],
+  "queues": {
+    "producers": [
+      {
+        "queue": "__QUEUE_NAME__",
+        "binding": "JOBS"
+      }
+    ],
+    "consumers": [
+      {
+        "queue": "__QUEUE_NAME__",
+        "max_batch_size": 1,
+        "max_batch_timeout": 1,
+        "max_retries": 2,
+        "retry_delay": 15,
+        "max_concurrency": 1
+      }
+    ]
+  },
+  "triggers": {
+    "crons": [
+      "0 17 * * *",
+      "0 9 * * SUN"
+    ]
+  },
+  "observability": {
+    "enabled": false
+  },
+  "keep_vars": true
+}
