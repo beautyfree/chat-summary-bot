@@ -1,6 +1,8 @@
 import {WEEKLY, weeklyJob, weeklySummary} from './weekly.js';
 import {DAILY_PROMPT} from '../prompts/daily.js';
+import {REPLIES, pickReply} from '../prompts/replies.js';
 const DAY = 86400;
+const SUMMARY_COOLDOWN = 10 * 60;
 const RETAIN = 7 * DAY;
 const MAX_ROWS = 2000;
 const MAX_INPUT_CHARS = 100000;
@@ -52,9 +54,16 @@ async function store(env,m) {
 }
 async function queueRequest(env, update, chat) {
   const end = now();
-  const allowed = await q(env,'INSERT INTO throttles(scope,at) VALUES(?,?) ON CONFLICT(scope) DO UPDATE SET at=excluded.at WHERE throttles.at <= excluded.at-60',`summary:${chat}`,end).run();
-  if (!changes(allowed)) { await send(env,chat,'Саммари уже запрошено недавно. Попробуй через минуту.'); return; }
-  await env.JOBS.send({id:`request:${update.update_id}`,group:groupId(env),target:chat,end,kind:'manual'});
+  const scope = `summary:${chat}`;
+  const allowed = await q(env,'INSERT INTO throttles(scope,at) VALUES(?,?) ON CONFLICT(scope) DO UPDATE SET at=excluded.at WHERE throttles.at <= excluded.at-?',scope,end,SUMMARY_COOLDOWN).run();
+  if (!changes(allowed)) { await send(env,chat,pickReply(REPLIES.cooldown)); return; }
+  try {
+    await env.JOBS.send({id:`request:${update.update_id}`,group:groupId(env),target:chat,end,kind:'manual'});
+  } catch (err) {
+    // Release only this request's reservation, never a later request's.
+    await q(env,'DELETE FROM throttles WHERE scope=? AND at=?',scope,end).run();
+    throw err;
+  }
 }
 async function admin(env,m) {
   try { const r=await tg(env,'getChatMember',{chat_id:groupId(env),user_id:m.from?.id}); return ['creator','administrator'].includes(r.status); } catch { return false; }
@@ -68,10 +77,10 @@ async function onUpdate(env,update) {
   const chat=val(m.chat.id), text=val(m.text).trim(), cmd=command(text,env), edited=!!update.edited_message;
   if (m.chat.type==='private') {
     if(chat!==recipientId(env) || val(m.from.id)!==recipientId(env) || edited) return;
-    if(!groupId(env)) { if(cmd==='start'||cmd==='summary') await send(env,chat,'Чат пока не подключен.'); return; }
-    if((cmd==='start'||cmd==='summary')&&!await recipientMember(env)){await send(env,chat,'Не удалось подтвердить твое участие в общем чате. Проверь, что ты в группе и у бота есть возможность проверить участников.');return;}
-    if(cmd==='start') {await setSetting(env,key(env,'dm_daily'),'1'); await send(env,chat,'Привет! Саммари за 24 часа буду присылать ежедневно в 20:00 МСК. /summary — получить сейчас, /stop — выключить рассылку.');}
-    else if(cmd==='stop') {await setSetting(env,key(env,'dm_daily'),'0'); await send(env,chat,'Ежедневная рассылка выключена. /summary доступно, /start включит ее снова.');}
+    if(!groupId(env)) { if(cmd==='start'||cmd==='summary') await send(env,chat,REPLIES.notConnected); return; }
+    if((cmd==='start'||cmd==='summary')&&!await recipientMember(env)){await send(env,chat,REPLIES.notMember);return;}
+    if(cmd==='start') {await setSetting(env,key(env,'dm_daily'),'1'); await send(env,chat,REPLIES.start);}
+    else if(cmd==='stop') {await setSetting(env,key(env,'dm_daily'),'0'); await send(env,chat,REPLIES.stop);}
     else if(cmd==='summary') await queueRequest(env,update,chat);
     return;
   }
@@ -80,9 +89,9 @@ async function onUpdate(env,update) {
   if(chat!==groupId(env))return;
   if(!edited && cmd==='id') {await send(env,chat,`ID этого чата: ${chat}`);return;}
   if(!edited && (cmd==='daily_on'||cmd==='daily_off')) {
-    if(!await admin(env,m)){await send(env,chat,'Эта команда доступна администратору чата.');return;}
+    if(!await admin(env,m)){await send(env,chat,REPLIES.adminOnly);return;}
     await setSetting(env,key(env,'group_daily'),cmd==='daily_on'?'1':'0');
-    await send(env,chat,cmd==='daily_on'?'Ежедневное саммари в общий чат включено (20:00 МСК).':'Ежедневное саммари в общий чат выключено.');return;
+    await send(env,chat,cmd==='daily_on'?REPLIES.groupOn:REPLIES.groupOff);return;
   }
   if(!edited && (cmd==='summary'||mentioned(text,env))){await queueRequest(env,update,chat);return;}
   if(!text.startsWith('/'))await store(env,m);
@@ -96,7 +105,7 @@ async function summarize(env, input, instructions=DAILY_PROMPT, format) {
 async function createSummary(env,job) {
   const result=await q(env,'SELECT message_id,sent_at,author,body,reply_to FROM messages WHERE chat_id=? AND sent_at > ? AND sent_at <= ? ORDER BY sent_at DESC,message_id DESC LIMIT ?',job.group,job.end-DAY,job.end,MAX_ROWS).all();
   const rows=result.results||[];
-  if(!rows.length)return {text:'За сутки пересказывать нечего. Дайте хоть сплетню!',empty:true};
+  if(!rows.length)return {text:pickReply(REPLIES.noMessages),empty:true};
   // Fit the most recent text in a bounded context; keep implementation details out of Telegram.
   let input=[], chars=0;
   for(const row of rows.slice(0,MAX_ROWS)) {
@@ -160,6 +169,6 @@ export default {
     try{await onUpdate(env,await request.json());return new Response('OK');}catch{console.warn('Webhook processing failed');return new Response('Retry',{status:500});}
   },
   async scheduled(event,env,ctx){ctx.waitUntil(scheduled(env,event.scheduledTime,event.cron));},
-  async queue(batch,env){for(const message of batch.messages){try{await runJob(env,message.body);message.ack();}catch{console.warn('Summary generation failed');if(message.attempts>=3){const j=message.body;if(j?.kind==='manual'&&[groupId(env),recipientId(env)].includes(j.target)){try{await send(env,j.target,'Не получилось составить саммари. Попробуй позже.');}catch{}}message.ack();}else message.retry({delaySeconds:15});}}}
+  async queue(batch,env){for(const message of batch.messages){try{await runJob(env,message.body);message.ack();}catch{console.warn('Summary generation failed');if(message.attempts>=3){const j=message.body;if(j?.kind==='manual'&&[groupId(env),recipientId(env)].includes(j.target)){try{await send(env,j.target,REPLIES.failed);}catch{}}message.ack();}else message.retry({delaySeconds:15});}}}
 };
 export {command,mentioned,splitText,onUpdate,runJob,scheduled};
