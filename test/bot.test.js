@@ -366,3 +366,72 @@ test('only explicit, authorized admin edits reach Telegram, once per message',as
   assert.equal(f.calls[2][1].get('photo').size,3);
   assert.equal(f.ai.length+f.queue.length,0);
 });
+
+test('literal username and code stay silent in host mode but legacy mentions still request a digest',async t=>{
+  const f=hostFixture(t);await f.enable();
+  const code=f.ask(1);
+  code.message.entities[0].type='code';
+  await onUpdate(f.env,code);
+  await onUpdate(f.env,f.update('@digest_test_bot',{id:2}));
+  assert.equal(f.queue.length+f.sent.length+f.ai.length,0);
+  assert.equal(f.db.prepare('select count(*) n from messages').get().n,2);
+  await onUpdate(f.env,f.ask(3));
+  await onUpdate(f.env,f.update('/host_off',{id:501}));
+  await onUpdate(f.env,f.update('@digest_test_bot',{id:4}));
+  assert.deepEqual(f.queue.map(j=>j.kind),['host','manual']);
+});
+
+test('photo size is enforced while streaming even without Telegram metadata',async t=>{
+  const {uploadPhoto}=await import('../src/host.js');
+  const uploads=[];
+  let bytes=2_000_000;
+  t.mock.method(globalThis,'fetch',async(url,req)=>{
+    if(url.endsWith('/setChatPhoto')){
+      uploads.push(req.body.get('photo').size);
+      return Response.json({ok:true});
+    }
+    return new Response(new Uint8Array(bytes));
+  });
+  const file={file_path:'photos/file_2.jpg'};
+  const env={TELEGRAM_BOT_TOKEN:'fake',GROUP_CHAT_ID:group};
+  await uploadPhoto(env,file);
+  bytes++;
+  await assert.rejects(uploadPhoto(env,file),/too large/);
+  bytes=0;
+  await assert.rejects(uploadPhoto(env,file),/Unexpected/);
+  bytes=4;
+  await assert.rejects(uploadPhoto(env,{...file,file_size:5}),/Unexpected/);
+  await assert.rejects(uploadPhoto(env,{...file,file_size:3}),/too large/);
+  assert.deepEqual(uploads,[2_000_000]);
+});
+
+test('early host redelivery waits for lease expiry and recovers exactly once',async t=>{
+  const start=Date.now();t.mock.method(Date,'now',()=>start);
+  const f=hostFixture(t);await f.enable();await onUpdate(f.env,f.ask(4));
+  const body=f.queue[0];
+  f.db.prepare('INSERT INTO jobs VALUES(?,?,?)').run(body.id,'processing',now()-100);
+  const events=[];
+  const message={body,attempts:2,ack(){events.push('ack')},retry(r){events.push(r.delaySeconds)}};
+  await bot.queue({messages:[message]},f.env);
+  assert.deepEqual(events,[5]);assert.equal(f.ai.length,0);
+  Date.now.mock.mockImplementation(()=>start+5000);
+  await bot.queue({messages:[message,message]},f.env);
+  assert.deepEqual(events,[5,'ack','ack']);
+  assert.equal(f.sent.length,1);assert.equal(f.ai.length,1);
+  for(const status of ['delivering','delivery_failed','complete']){
+    f.db.prepare('UPDATE jobs SET status=?,updated_at=?').run(status,now()-200);
+    await runJob(f.env,body);
+  }
+  assert.equal(f.ai.length,1);
+});
+
+for(const fails of [false,true])test('late worker cannot send or delete a newer claim, failure='+fails,async t=>{
+  const f=hostFixture(t);await f.enable();await onUpdate(f.env,f.ask(5));
+  const job=f.queue[0], newer=now()+105;
+  f.duringModel=()=>f.db.prepare('UPDATE jobs SET updated_at=? WHERE id=?').run(newer,job.id);
+  f.setFail(fails);
+  if(fails)await assert.rejects(runJob(f.env,job),/429/);
+  else await runJob(f.env,job);
+  assert.equal(f.sent.length,0);
+  assert.deepEqual({...f.db.prepare('SELECT * FROM jobs').get()},{id:job.id,status:'processing',updated_at:newer});
+});

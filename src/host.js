@@ -40,14 +40,30 @@ export async function weeklyStats(env, job) {
 
 // Telegram requires a new upload for setChatPhoto, even for an existing Telegram photo.
 export async function uploadPhoto(env, file) {
-  if (!/^photos\/[\w-]+\.jpg$/.test(file.file_path) || !(file.file_size > 0 && file.file_size <= 2_000_000))
+  const limit=2_000_000;
+  const expected=file.file_size;
+  if (!/^photos\/[\w-]+\.jpg$/.test(file.file_path) || (expected!==undefined &&
+      (!Number.isSafeInteger(expected) || expected<=0 || expected>limit)))
     throw new Error('Unsupported chat photo');
   const token=env.TELEGRAM_BOT_TOKEN;
   const response=await fetch(`https://api.telegram.org/file/bot${token}/${file.file_path}`,
     {redirect:'error',signal:AbortSignal.timeout(15000)});
-  if(!response.ok)throw new Error('Photo download failed');
-  const photo=await response.blob();
-  if(photo.size!==file.file_size)throw new Error('Unexpected photo size');
+  if(!response.ok || !response.body)throw new Error('Photo download failed');
+  // Telegram may omit file_size. Bound the stream even if metadata is wrong.
+  const reader=response.body.getReader(), chunks=[];
+  let size=0;
+  while(true){
+    const {done,value}=await reader.read();
+    if(done)break;
+    size+=value.byteLength;
+    if(size>(expected??limit)){
+      await reader.cancel();
+      throw new Error('Photo too large');
+    }
+    chunks.push(value);
+  }
+  if(!size || (expected!==undefined && size!==expected))throw new Error('Unexpected photo size');
+  const photo=new Blob(chunks,{type:'image/jpeg'});
   const body=new FormData();
   body.set('chat_id',String(env.GROUP_CHAT_ID));
   body.set('photo',photo,'chat.jpg');

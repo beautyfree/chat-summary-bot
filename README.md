@@ -16,7 +16,8 @@ Existing subscriptions, the seven-day history window and the ten-minute
 `/summary` cooldown stay in place.
 
 - With the host on, mention the bot in text or reply to its message for a short
-  answer. Use `/summary` for the digest. The group gets one host request per
+  answer. Only Telegram mention entities count. Plain username text, including
+  code snippets, stays silent. Use `/summary` for the digest. The group gets one host request per
   five minutes. Extra requests are silently skipped. Each attempt uses up to
   eight preceding messages from the last 30 minutes plus the question, each
   clipped to 400 characters, with a 256-token output budget. Context is group-wide.

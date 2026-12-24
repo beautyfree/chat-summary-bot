@@ -4,6 +4,8 @@ import {WEEKLY, weeklyJob, weeklySummary} from './weekly.js';
 import {DAILY_PROMPT} from '../prompts/daily.js';
 import {REPLIES, pickReply} from '../prompts/replies.js';
 const DAY = 86400;
+// Allow the 90-second model request to finish before retrying an abandoned host job.
+const HOST_LEASE = 105;
 const SUMMARY_COOLDOWN = 10 * 60;
 const RETAIN = 7 * DAY;
 const MAX_ROWS = 2000;
@@ -127,13 +129,9 @@ async function decorate(env,m,cmd,text) {
     await send(env,chat,'Не удалось подтвердить изменение. Проверь права бота и настройки группы.');
   }
 }
-async function onHostMessage(env,m,text) {
-  if(!text || text.startsWith('/'))return false;
-  const direct=addressed(m,username(env)), emoji=reaction(text);
-  if(!direct && !emoji && !mentioned(text,env))return false;
-  if(!await hostEnabled(env))return false;
+async function onHostMessage(env,m,direct,emoji) {
   await store(env,m);
-  if(!freshMessage(m))return true;
+  if(!freshMessage(m))return;
   if(direct){
     const group=groupId(env);
     await enqueue(env,{kind:'host',id:`host:${group}:${m.message_id}`,target:group,messageId:m.message_id},key(env,'host_reply'),300);
@@ -142,7 +140,6 @@ async function onHostMessage(env,m,text) {
       await tg(env,'setMessageReaction',{chat_id:groupId(env),message_id:m.message_id,reaction:[{type:'emoji',emoji}]});
     } catch { console.warn('Host reaction unavailable'); }
   }
-  return true;
 }
 async function onUpdate(env,update) {
   const m=update.message || update.edited_message;
@@ -176,8 +173,18 @@ async function onUpdate(env,update) {
     if(!edited)await decorate(env,m,'host_photo',m.caption.trim());
     return;
   }
-  if(!edited && await onHostMessage(env,m,text))return;
-  if(!edited && (cmd==='summary'||mentioned(text,env))){await queueRequest(env,update,chat);return;}
+  if(!edited && cmd==='summary')return queueRequest(env,update,chat);
+  if(!edited && text){
+    const direct=addressed(m,username(env)), emoji=reaction(text), literal=mentioned(text,env);
+    if(direct || emoji || literal){
+      if(await hostEnabled(env)){
+        if(direct || emoji)return onHostMessage(env,m,direct,emoji);
+      } else if(literal){
+        // Only the legacy digest accepts a username without a Telegram mention entity.
+        return queueRequest(env,update,chat);
+      }
+    }
+  }
   if(!text.startsWith('/'))await store(env,m);
 }
 async function summarize(env, input, instructions=DAILY_PROMPT, format, maxTokens=1600) {
@@ -221,14 +228,34 @@ async function targets(env,job) {
 async function runJob(env,job){
   if(!job || typeof job.id!=='string' || !Number.isInteger(job.end) || job.end<now()-DAY || job.end>now()+60)return;
   const dests=await targets(env,job);if(!dests.length)return;
-  const claimed=await q(env,'INSERT INTO jobs(id,status,updated_at) VALUES(?,?,?) ON CONFLICT(id) DO NOTHING',job.id,'processing',now()).run();
-  if(!changes(claimed))return;
+  const started=now();
+  const claimed=await q(env,`
+    INSERT INTO jobs(id,status,updated_at) VALUES(?,'processing',?)
+    ON CONFLICT(id) DO UPDATE SET updated_at=excluded.updated_at
+    WHERE ?='host' AND jobs.status='processing' AND jobs.updated_at<=excluded.updated_at-?
+  `,job.id,started,job.kind,HOST_LEASE).run();
+  if(!changes(claimed)){
+    if(job.kind!=='host')return;
+    const active=await q(env,"SELECT updated_at FROM jobs WHERE id=? AND status='processing'",job.id).first();
+    if(active)return {delaySeconds:Math.max(1,active.updated_at+HOST_LEASE-now())};
+    return;
+  }
+  // The claim timestamp fences late workers after another attempt takes over.
   let summary;
-  try{summary=job.kind==='host' ? await hostReply(env,job,summarize)
-    : job.kind==='weekly' ? await weeklySummary(env,job,summarize,await hostEnabled(env))
-    : await createSummary(env,job);}catch(err){await q(env,'DELETE FROM jobs WHERE id=? AND status=?',job.id,'processing').run();throw err;}
-  // Prefer no duplicate sends if delivery is uncertain. Retry only before delivery.
-  await q(env,'UPDATE jobs SET status=?,updated_at=? WHERE id=?','delivering',now(),job.id).run();
+  try {
+    summary=job.kind==='host' ? await hostReply(env,job,summarize)
+      : job.kind==='weekly' ? await weeklySummary(env,job,summarize,await hostEnabled(env))
+      : await createSummary(env,job);
+  } catch(err) {
+    await q(env,"DELETE FROM jobs WHERE id=? AND status='processing' AND updated_at=?",job.id,started).run();
+    throw err;
+  }
+  // Never reclaim a delivery whose outcome is uncertain.
+  const delivery=await q(env,`
+    UPDATE jobs SET status='delivering',updated_at=?
+    WHERE id=? AND status='processing' AND updated_at=?
+  `,now(),job.id,started).run();
+  if(!changes(delivery))return;
   const current=await targets(env,job);let failed=false;
   for(const dest of dests.filter(d=>current.includes(d))){
     if(summary.empty && job.kind!=='manual')continue;
@@ -261,6 +288,22 @@ export default {
     try{await onUpdate(env,await request.json());return new Response('OK');}catch{console.warn('Webhook processing failed');return new Response('Retry',{status:500});}
   },
   async scheduled(event,env,ctx){ctx.waitUntil(scheduled(env,event.scheduledTime,event.cron));},
-  async queue(batch,env){for(const message of batch.messages){try{await runJob(env,message.body);message.ack();}catch{console.warn('Summary generation failed');if(message.attempts>=3){const j=message.body;if(j?.kind==='manual'&&[groupId(env),recipientId(env)].includes(j.target)){try{await send(env,j.target,REPLIES.failed);}catch{}}message.ack();}else message.retry({delaySeconds:15});}}}
+  async queue(batch,env){
+    for(const message of batch.messages){
+      try {
+        const retry=await runJob(env,message.body);
+        if(retry)message.retry(retry);
+        else message.ack();
+      } catch {
+        console.warn('Summary generation failed');
+        if(message.attempts<3){message.retry({delaySeconds:15});continue;}
+        const j=message.body;
+        if(j?.kind==='manual'&&[groupId(env),recipientId(env)].includes(j.target)){
+          try{await send(env,j.target,REPLIES.failed);}catch{}
+        }
+        message.ack();
+      }
+    }
+  }
 };
 export {command,mentioned,splitText,onUpdate,runJob,scheduled};
