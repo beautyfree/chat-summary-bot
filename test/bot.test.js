@@ -4,6 +4,7 @@ import {DatabaseSync} from 'node:sqlite';
 import fs from 'node:fs';
 import bot,{onUpdate,runJob,scheduled,splitText} from '../src/index.js';
 import {DAILY_PROMPT} from '../prompts/daily.js';
+import {REPLIES} from '../prompts/replies.js';
 import {WEEKLY_PROMPT, WEEKLY_NOTES_PROMPT} from '../prompts/weekly.js';
 const now=()=>Math.floor(Date.now()/1000);
 const group='-9001', recipient='9002';
@@ -28,6 +29,8 @@ test('summary cooldown is ten minutes per destination; command and mention share
   await onUpdate(f.env,f.update('/summary',{id:3,user:456}));
   assert.deepEqual(f.queue.map(j=>j.target),[group]);
   assert.match(f.sent.at(-1).text,/10 минут/);
+  assert.ok(REPLIES.cooldown.includes(f.sent.at(-1).text));
+  assert.equal(f.ai.length,0);
   await onUpdate(f.env,f.update('/summary',{id:4,private:true}));
   assert.deepEqual(f.queue.map(j=>j.target),[group,recipient]);
   Date.now.mock.mockImplementation(()=>start+599000);
@@ -157,4 +160,22 @@ test('busy day has bounded input and no coverage notices',async t=>{
   await runJob(f.env,f.queue.shift());
   assert.ok(f.ai[0].input.length<100100);
   assert.equal(f.sent[0].text,'Саммари за 24 часа\n\nОбсудили поездку.');
+});
+
+
+test('command replies and cooldown cost no model calls',async t=>{
+  const f=fixture(t);
+  await onUpdate(f.env,f.update('/start',{private:true,id:100}));
+  assert.equal(f.sent.at(-1).text,REPLIES.start);
+  await onUpdate(f.env,f.update('/stop',{private:true,id:101}));
+  assert.equal(f.sent.at(-1).text,REPLIES.stop);
+  await onUpdate(f.env,f.update('/daily_on',{id:102}));
+  assert.equal(f.sent.at(-1).text,REPLIES.groupOn);
+  await onUpdate(f.env,f.update('/daily_off',{id:103}));
+  assert.equal(f.sent.at(-1).text,REPLIES.groupOff);
+  await onUpdate(f.env,f.update('/summary',{id:104}));
+  await onUpdate(f.env,f.update('/summary',{id:105}));
+  assert.ok(REPLIES.cooldown.includes(f.sent.at(-1).text));
+  assert.equal(f.ai.length,0);
+  assert.equal(f.queue.length,1);
 });
