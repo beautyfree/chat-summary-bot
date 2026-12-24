@@ -179,3 +179,39 @@ test('command replies and cooldown cost no model calls',async t=>{
   assert.equal(f.ai.length,0);
   assert.equal(f.queue.length,1);
 });
+
+
+test('failed enqueue releases the cooldown so the same command can retry',async t=>{
+  const f=fixture(t);
+  const send=f.env.JOBS.send;
+  f.env.JOBS.send=async()=>{throw Error('queue unavailable');};
+  const update=f.update('/summary',{id:106});
+  await assert.rejects(onUpdate(f.env,update),/queue unavailable/);
+  assert.equal(f.queue.length,0);
+  assert.equal(f.db.prepare('select count(*) n from throttles').get().n,0);
+  f.env.JOBS.send=send;
+  await onUpdate(f.env,update);
+  assert.equal(f.queue.length,1);
+  assert.equal(f.ai.length,0);
+});
+
+
+test('an older enqueue failure does not release a newer reservation',async t=>{
+  const start=Date.now();
+  t.mock.method(Date,'now',()=>start);
+  const f=fixture(t);
+  const send=f.env.JOBS.send;
+  let rejectFirst, notifyStarted;
+  const started=new Promise(resolve=>{notifyStarted=resolve;});
+  f.env.JOBS.send=()=>new Promise((resolve,reject)=>{rejectFirst=reject;notifyStarted();});
+  const old=assert.rejects(onUpdate(f.env,f.update('/summary',{id:107})),/queue unavailable/);
+  await started;
+  Date.now.mock.mockImplementation(()=>start+600000);
+  f.env.JOBS.send=send;
+  await onUpdate(f.env,f.update('/summary',{id:108}));
+  rejectFirst(Error('queue unavailable'));
+  await old;
+  await onUpdate(f.env,f.update('/summary',{id:109}));
+  assert.equal(f.queue.length,1);
+  assert.equal(f.db.prepare('select at from throttles').get().at,Math.floor(start/1000)+600);
+});

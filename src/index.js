@@ -54,9 +54,16 @@ async function store(env,m) {
 }
 async function queueRequest(env, update, chat) {
   const end = now();
-  const allowed = await q(env,'INSERT INTO throttles(scope,at) VALUES(?,?) ON CONFLICT(scope) DO UPDATE SET at=excluded.at WHERE throttles.at <= excluded.at-?',`summary:${chat}`,end,SUMMARY_COOLDOWN).run();
+  const scope = `summary:${chat}`;
+  const allowed = await q(env,'INSERT INTO throttles(scope,at) VALUES(?,?) ON CONFLICT(scope) DO UPDATE SET at=excluded.at WHERE throttles.at <= excluded.at-?',scope,end,SUMMARY_COOLDOWN).run();
   if (!changes(allowed)) { await send(env,chat,pickReply(REPLIES.cooldown)); return; }
-  await env.JOBS.send({id:`request:${update.update_id}`,group:groupId(env),target:chat,end,kind:'manual'});
+  try {
+    await env.JOBS.send({id:`request:${update.update_id}`,group:groupId(env),target:chat,end,kind:'manual'});
+  } catch (err) {
+    // Release only this request's reservation, never a later request's.
+    await q(env,'DELETE FROM throttles WHERE scope=? AND at=?',scope,end).run();
+    throw err;
+  }
 }
 async function admin(env,m) {
   try { const r=await tg(env,'getChatMember',{chat_id:groupId(env),user_id:m.from?.id}); return ['creator','administrator'].includes(r.status); } catch { return false; }
