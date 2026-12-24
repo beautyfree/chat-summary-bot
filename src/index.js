@@ -1,6 +1,7 @@
 import {WEEKLY, weeklyJob, weeklySummary} from './weekly.js';
 import {DAILY_PROMPT} from '../prompts/daily.js';
 const DAY = 86400;
+const SUMMARY_COOLDOWN = 10 * 60;
 const RETAIN = 7 * DAY;
 const MAX_ROWS = 2000;
 const MAX_INPUT_CHARS = 100000;
@@ -52,8 +53,8 @@ async function store(env,m) {
 }
 async function queueRequest(env, update, chat) {
   const end = now();
-  const allowed = await q(env,'INSERT INTO throttles(scope,at) VALUES(?,?) ON CONFLICT(scope) DO UPDATE SET at=excluded.at WHERE throttles.at <= excluded.at-60',`summary:${chat}`,end).run();
-  if (!changes(allowed)) { await send(env,chat,'Саммари уже запрошено недавно. Попробуй через минуту.'); return; }
+  const allowed = await q(env,'INSERT INTO throttles(scope,at) VALUES(?,?) ON CONFLICT(scope) DO UPDATE SET at=excluded.at WHERE throttles.at <= excluded.at-?',`summary:${chat}`,end,SUMMARY_COOLDOWN).run();
+  if (!changes(allowed)) { await send(env,chat,'Не так быстро, брат. Саммари можно раз в 10 минут.'); return; }
   await env.JOBS.send({id:`request:${update.update_id}`,group:groupId(env),target:chat,end,kind:'manual'});
 }
 async function admin(env,m) {

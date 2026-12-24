@@ -18,7 +18,27 @@ function fixture(t){
 test('unauthenticated webhook rejected; other chat ignored',async t=>{const f=fixture(t);const r=await bot.fetch(new Request('https://example.invalid/telegram',{method:'POST',body:'{}'}),f.env);assert.equal(r.status,401);await onUpdate(f.env,f.update('not our chat',{chat:'-1008'}));assert.equal(f.db.prepare('select count(*) n from messages').get().n,0);});
 test('before group binding only /id responds; does not collect',async t=>{const f=fixture(t);f.env.GROUP_CHAT_ID='';await onUpdate(f.env,f.update('private chat content'));await onUpdate(f.env,f.update('/id'));assert.equal(f.sent.length,1);assert.match(f.sent[0].text,/-9001/);assert.equal(f.db.prepare('select count(*) n from messages').get().n,0);});
 test('authenticated webhook persists messages; edits and duplicate delivery are safe',async t=>{const f=fixture(t);const r=await bot.fetch(new Request('https://example.invalid/telegram',{method:'POST',headers:{'x-telegram-bot-api-secret-token':'fake-secret'},body:JSON.stringify(f.update('first'))}),f.env);assert.equal(r.status,200);await onUpdate(f.env,f.update('second',{edited:true}));await onUpdate(f.env,f.update('second',{edited:true}));assert.deepEqual(f.db.prepare('select body from messages').all().map(v=>v.body),['second']);});
-test('command and mention enqueue summary with 60-second throttling; ignores command for other bot',async t=>{const f=fixture(t);await onUpdate(f.env,f.update('/summary@other_bot'));assert.equal(f.queue.length,0);await onUpdate(f.env,f.update('@digest_test_bot',{id:2}));await onUpdate(f.env,f.update('/summary',{id:3}));assert.equal(f.queue.length,1);assert.equal(f.queue[0].target,group);});
+test('summary cooldown is ten minutes per destination; command and mention share group quota',async t=>{
+  const start=Date.now();
+  t.mock.method(Date,'now',()=>start);
+  const f=fixture(t);
+  await onUpdate(f.env,f.update('/summary@other_bot'));
+  assert.equal(f.queue.length,0);
+  await onUpdate(f.env,f.update('@digest_test_bot',{id:2}));
+  await onUpdate(f.env,f.update('/summary',{id:3,user:456}));
+  assert.deepEqual(f.queue.map(j=>j.target),[group]);
+  assert.match(f.sent.at(-1).text,/10 минут/);
+  await onUpdate(f.env,f.update('/summary',{id:4,private:true}));
+  assert.deepEqual(f.queue.map(j=>j.target),[group,recipient]);
+  Date.now.mock.mockImplementation(()=>start+599000);
+  await onUpdate(f.env,f.update('/summary',{id:5}));
+  await onUpdate(f.env,f.update('/summary',{id:6,private:true}));
+  assert.equal(f.queue.length,2);
+  Date.now.mock.mockImplementation(()=>start+600000);
+  await onUpdate(f.env,f.update('/summary',{id:7,user:456}));
+  await onUpdate(f.env,f.update('/summary',{id:8,private:true}));
+  assert.deepEqual(f.queue.map(j=>j.target),[group,recipient,group,recipient]);
+});
 test('summary uses only recent allowed chat data; output sent only once, no model storage',async t=>{const f=fixture(t);await onUpdate(f.env,f.update('встречаемся завтра',{id:2}));await onUpdate(f.env,f.update('stale',{id:3,date:now()-90000}));await onUpdate(f.env,f.update('/summary',{id:4}));const job=f.queue[0];await runJob(f.env,job);await runJob(f.env,job);assert.equal(f.ai.length,1);assert.equal(f.ai[0].store,false);assert.match(f.ai[0].input,/встречаемся завтра/);assert.doesNotMatch(f.ai[0].input,/stale/);assert.match(f.sent.at(-1).text,/Обсудили поездку/);});
 test('private subscription restricted to recipient and membership, /stop cancels daily',async t=>{const f=fixture(t);await onUpdate(f.env,f.update('/start',{private:true,chat:'444',user:'444'}));assert.equal(f.sent.length,0);f.setMember('left');await onUpdate(f.env,f.update('/start',{private:true}));assert.equal(f.db.prepare('select count(*) n from settings').get().n,0);f.setMember('member');await onUpdate(f.env,f.update('/start',{private:true}));await scheduled(f.env,Date.now());assert.equal(f.queue.length,1);await onUpdate(f.env,f.update('/stop',{private:true}));await runJob(f.env,f.queue[0]);assert.equal(f.ai.length,0);});
 test('daily group and private destinations share one summary, cleanup old data',async t=>{const f=fixture(t);await onUpdate(f.env,f.update('новость',{id:10}));f.db.prepare('INSERT INTO messages VALUES(?,?,?,?,?,?)').run(group,99,now()-8*86400,'old','delete me',null);await onUpdate(f.env,f.update('/start',{private:true}));await onUpdate(f.env,f.update('/daily_on',{id:20}));await scheduled(f.env,Date.now());assert.equal(f.db.prepare('select count(*) n from messages').get().n,1);await runJob(f.env,f.queue[0]);assert.equal(f.ai.length,1);assert.deepEqual(f.sent.slice(-2).map(p=>p.chat_id),[recipient,group]);});
