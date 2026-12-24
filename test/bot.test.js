@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import {DatabaseSync} from 'node:sqlite';
 import fs from 'node:fs';
 import bot,{onUpdate,runJob,scheduled,splitText} from '../src/index.js';
+import {DAILY_PROMPT} from '../prompts/daily.js';
+import {WEEKLY_PROMPT, WEEKLY_NOTES_PROMPT} from '../prompts/weekly.js';
 const now=()=>Math.floor(Date.now()/1000);
 const group='-9001', recipient='9002';
 const migration=fs.readFileSync(new URL('../migrations/0001_init.sql',import.meta.url),'utf8');
@@ -37,6 +39,7 @@ test('webhook /summary stays silent until the finished summary, in group and DM'
     await runJob(f.env, f.queue.shift());
     assert.equal(f.sent.length, before + 1);
     assert.match(f.sent.at(-1).text, /Обсудили поездку/);
+    assert.equal(f.ai.at(-1).instructions, DAILY_PROMPT);
     assert.match(f.ai.at(-1).instructions, /свой друган.*Без эмодзи/);
     assert.match(f.ai.at(-1).instructions, /сами ребята матерятся.*можешь материться.*обойдись без мата/);
   }
@@ -74,6 +77,7 @@ test('Sunday noon MSK to noon MSK, group only, duplicate safe, forecast last',as
   assert.match(f.ai[0].input,/first-in.*last-in/s);
   assert.doesNotMatch(f.ai[0].input,/too-old|next-week|foreign/);
   assert.equal(f.ai[0].store,false);
+  assert.equal(f.ai[0].instructions,WEEKLY_PROMPT);
   assert.match(f.ai[0].instructions,/шуточных прогноза/);
   assert.deepEqual(f.sent.map(p=>p.chat_id),[group]);
   assert.match(f.sent[0].text,/Ранее в нашем сериале.*12-20 12:00.*12-27 12:00.*Прогноз на следующую неделю.*— Шутка один\n— Шутка два$/s);
@@ -101,6 +105,8 @@ test('high volume spans all seven days, bounded calls and silent sampling',async
   for(let d=0;d<7;d++)for(let i=0;i<700;i++)f.add(sunday-(7-d)*86400+i,'day'+d+'-'+i+'x'.repeat(80));
   await trigger(f);await runJob(f.env,f.queue[0]);
   assert.ok(f.ai.length>1 && f.ai.length<=4);
+  assert.ok(f.ai.slice(0,-1).every(x=>x.instructions===WEEKLY_NOTES_PROMPT));
+  assert.equal(f.ai.at(-1).instructions,WEEKLY_PROMPT);
   const all=f.ai.map(x=>x.input).join(' ');
   for(let d=0;d<7;d++)for(const i of [0,699])assert.ok(all.includes('day'+d+'-'+i+'x'));
   assert.ok(f.ai.every(x=>x.input.length<=100000 && x.store===false));
